@@ -607,7 +607,7 @@ impl App {
                     ui.colored_label(theme::RED, &self.status);
                 }
                 ui.add_space(12.0);
-                ui.weak("Space: play/pause · Left/Right: 5 s\nDouble-click: fullscreen · drop a file to open");
+                ui.weak("Space: play/pause · U: upscaler on/off\nLeft/Right: 5 s · double-click: fullscreen\nDrop a file to open");
             });
         });
     }
