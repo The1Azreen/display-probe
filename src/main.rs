@@ -24,11 +24,15 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 use video::{CaptureConfig, Decoder, Frame, Input, Mode, Source, Transfer};
 
+/// Default and minimum window sizes, in points.
+const WINDOW_SIZE: [f32; 2] = [1440.0, 860.0];
+const MIN_WINDOW_SIZE: [f32; 2] = [720.0, 420.0];
+
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1440.0, 860.0])
-            .with_min_inner_size([720.0, 420.0])
+            .with_inner_size(WINDOW_SIZE)
+            .with_min_inner_size(MIN_WINDOW_SIZE)
             .with_title("display-probe")
             .with_drag_and_drop(true),
         renderer: eframe::Renderer::Wgpu,
@@ -180,6 +184,8 @@ struct App {
     /// Picture size in physical pixels at the last layout, for the side panel.
     out_px: Option<[u32; 2]>,
     capture: CaptureDialog,
+    /// The restored window size has been checked.
+    window_checked: bool,
 }
 
 impl App {
@@ -209,6 +215,7 @@ impl App {
             status: "Open a video, start a capture card, or drop a file on the window.".into(),
             out_px: None,
             capture: CaptureDialog::default(),
+            window_checked: false,
         };
         // `display-probe video.mp4` (also how Windows "Open with" passes the file), or
         // `display-probe --capture "Elgato 4K X"` to start a capture card directly.
@@ -793,6 +800,20 @@ impl App {
         }
     }
 
+    /// eframe restores the last window geometry, including a degenerate one saved
+    /// while the window was minimised. Below the minimum size, start over at the default.
+    fn fix_restored_window(&mut self, ctx: &egui::Context) {
+        if self.window_checked {
+            return;
+        }
+        let Some(inner) = ctx.input(|i| i.viewport().inner_rect) else { return };
+        self.window_checked = true;
+        if inner.width() < MIN_WINDOW_SIZE[0] || inner.height() < MIN_WINDOW_SIZE[1] {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(WINDOW_SIZE.into()));
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(80.0, 80.0)));
+        }
+    }
+
     /// Letterboxed picture rectangle, snapped to whole physical pixels.
     fn picture_rect(&self, area: egui::Rect, ppp: f32) -> Option<(egui::Rect, [u32; 2])> {
         let src = self.source.as_ref()?;
@@ -811,6 +832,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
+        self.fix_restored_window(ctx);
         self.keys(ctx);
         self.advance();
         self.top_bar(ui);

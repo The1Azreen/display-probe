@@ -213,8 +213,10 @@ fn hlg_to_nits(e: vec3<f32>) -> vec3<f32> {
     return 1000.0 * pow(max(ys, 1e-6), 0.2) * scene;
 }
 
-// HDR light -> SDR-relative light: SDR white maps to 1.0 and the source peak
-// rolls off to 1.0 (extended Reinhard on the brightest channel keeps hues).
+// HDR light -> SDR-relative light (SDR white = 1.0). Below a knee the picture
+// is left untouched; above it, highlights roll off smoothly so the source peak
+// lands exactly on white (BT.2390-style shape, extended Reinhard on the
+// excess). Applied to the brightest channel, so hues do not shift.
 fn tone_map(nits: vec3<f32>) -> vec3<f32> {
     var rgb = nits;
     if (P.prim2020 == 1u) {
@@ -225,10 +227,13 @@ fn tone_map(nits: vec3<f32>) -> vec3<f32> {
     }
     rgb = max(rgb, vec3<f32>(0.0)) / P.sdr_white;
     let l = max(max(rgb.r, rgb.g), rgb.b);
-    if (l <= 0.0) { return vec3<f32>(0.0); }
-    let w = max(P.peak / P.sdr_white, 1.0);
-    let mapped = l * (1.0 + l / (w * w)) / (1.0 + l);
-    return min(rgb * (mapped / l), vec3<f32>(1.0));
+    let knee = 0.75;
+    let peak = max(P.peak / P.sdr_white, 1.0);
+    if (l <= knee || peak <= 1.0) { return min(rgb, vec3<f32>(1.0)); }
+    let t = (l - knee) / (1.0 - knee);
+    let m = (peak - knee) / (1.0 - knee);
+    let mapped = knee + (1.0 - knee) * t * (1.0 + t / (m * m)) / (1.0 + t);
+    return min(rgb * (min(mapped, 1.0) / l), vec3<f32>(1.0));
 }
 
 @fragment
