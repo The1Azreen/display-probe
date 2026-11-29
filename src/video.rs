@@ -406,7 +406,7 @@ mod tests {
                 assert!(f.deep);
                 assert_eq!(f.data.len(), Frame::byte_len(f.width, f.height, true));
                 // P010: 10-bit values in the top bits, so the low 6 bits are zero.
-                assert!(f.luma().chunks_exact(2).all(|b| b[0] & 0x3f == 0));
+                assert!(f.luma().as_chunks::<2>().0.iter().all(|b| b[0] & 0x3f == 0));
                 got += 1;
             } else {
                 std::thread::sleep(std::time::Duration::from_millis(10));

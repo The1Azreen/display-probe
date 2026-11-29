@@ -11,7 +11,8 @@ window on an RX 6800 XT. 59.7 fps shown, no frames skipped, 10 ms of audio buffe
   build runs on AMD, Intel and NVIDIA. The panel shows which GPU and backend are in use.
 - **Upscaling:** each frame is converted from YUV and resampled straight to the
   window's pixel size on the GPU: Bilinear, Catmull-Rom or Lanczos-3 (anti-ringing),
-  plus contrast-limited luma sharpening.
+  plus contrast-limited luma sharpening. The **Upscaler** switch (or U) turns it off
+  for plain bilinear scaling, to compare.
 - **Capture cards:** any DirectShow device (tested with an Elgato 4K X at 3840×2160
   60 fps NV12). Live mode always shows the newest frame and keeps audio within
   about 80 ms, so latency cannot build up. `display-probe --capture "Elgato 4K X"`
@@ -44,7 +45,7 @@ cargo run --release -- path\to\video.mp4
 ```
 
 Or start it without a file and use **Open video…** / **Capture card…**, or drop a
-file on the window. Space plays/pauses, Left/Right seeks 5 s and a double-click
+file on the window. Space plays/pauses, Left/Right seeks 5 s, U toggles the upscaler and a double-click
 toggles fullscreen. Set `WGPU_BACKEND=dx12` or `WGPU_BACKEND=vulkan` to choose the
 graphics API.
 

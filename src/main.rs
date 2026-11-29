@@ -56,6 +56,8 @@ struct SavedCapture {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
+    /// Off: plain bilinear scaling, no sharpening (what a normal player shows).
+    upscaler: bool,
     scaler: Scaler,
     sharpen: f32,
     hw_decode: bool,
@@ -71,6 +73,7 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            upscaler: true,
             scaler: Scaler::Lanczos3,
             sharpen: 0.3,
             hw_decode: true,
@@ -505,12 +508,19 @@ impl App {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.add_space(6.0);
                 ui.heading("Upscaling");
-                egui::ComboBox::from_label("Scaler").selected_text(self.settings.scaler.label()).show_ui(ui, |ui| {
-                    for s in Scaler::ALL {
-                        ui.selectable_value(&mut self.settings.scaler, s, s.label());
-                    }
+                ui.checkbox(&mut self.settings.upscaler, "Upscaler (U)")
+                    .on_hover_text("Off shows plain bilinear scaling with no sharpening, for comparison.");
+                ui.add_enabled_ui(self.settings.upscaler, |ui| {
+                    egui::ComboBox::from_label("Scaler").selected_text(self.settings.scaler.label()).show_ui(
+                        ui,
+                        |ui| {
+                            for s in Scaler::ALL {
+                                ui.selectable_value(&mut self.settings.scaler, s, s.label());
+                            }
+                        },
+                    );
+                    ui.add(egui::Slider::new(&mut self.settings.sharpen, 0.0..=1.0).text("Sharpen"));
                 });
-                ui.add(egui::Slider::new(&mut self.settings.sharpen, 0.0..=1.0).text("Sharpen"));
                 let file = self.source.as_ref().is_some_and(|s| !s.live());
                 if ui
                     .add_enabled(
@@ -816,6 +826,9 @@ impl App {
         if space {
             self.toggle_play();
         }
+        if ctx.input(|i| i.key_pressed(egui::Key::U)) {
+            self.settings.upscaler = !self.settings.upscaler;
+        }
         if self.projector.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.projector = None;
         }
@@ -868,8 +881,8 @@ impl App {
                     frame: frame.clone(),
                     frame_id: self.frame_id,
                     dst_size: [px[0] as f32, px[1] as f32],
-                    scaler: self.settings.scaler,
-                    sharpen: self.settings.sharpen,
+                    scaler: if self.settings.upscaler { self.settings.scaler } else { Scaler::Bilinear },
+                    sharpen: if self.settings.upscaler { self.settings.sharpen } else { 0.0 },
                     colour: gpu::Colour {
                         matrix: src.info.matrix,
                         limited_range: src.info.limited_range,
