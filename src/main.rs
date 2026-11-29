@@ -10,6 +10,7 @@
 
 mod audio;
 mod gpu;
+mod monitors;
 mod theme;
 mod video;
 
@@ -186,6 +187,8 @@ struct App {
     capture: CaptureDialog,
     /// The restored window size has been checked.
     window_checked: bool,
+    /// Fullscreen projector (video only) on this monitor, like OBS's projector.
+    projector: Option<monitors::Monitor>,
 }
 
 impl App {
@@ -216,14 +219,23 @@ impl App {
             out_px: None,
             capture: CaptureDialog::default(),
             window_checked: false,
+            projector: None,
         };
-        // `display-probe video.mp4` (also how Windows "Open with" passes the file), or
-        // `display-probe --capture "Elgato 4K X"` to start a capture card directly.
-        let args: Vec<_> = std::env::args_os().skip(1).collect();
-        match args.as_slice() {
-            [flag, name, ..] if flag == "--capture" => app.start_capture_by_name(&name.to_string_lossy()),
-            [path, ..] => app.open(Path::new(path)),
-            [] => {}
+        // display-probe [video.mp4 | --capture "Elgato 4K X"] [--projector 2]
+        // A bare path is also how Windows "Open with" passes the file. --projector
+        // takes the display number Windows shows (Display 2 -> 2).
+        let mut args = std::env::args_os().skip(1);
+        while let Some(arg) = args.next() {
+            if arg == "--capture" {
+                if let Some(name) = args.next() {
+                    app.start_capture_by_name(&name.to_string_lossy());
+                }
+            } else if arg == "--projector" {
+                let wanted = args.next().map(|n| format!("Display {}", n.to_string_lossy()));
+                app.projector = monitors::list().into_iter().find(|m| Some(&m.name) == wanted.as_ref());
+            } else {
+                app.open(Path::new(&arg));
+            }
         }
         Ok(app)
     }
@@ -446,6 +458,24 @@ impl App {
                 if ui.button("Capture card…").clicked() {
                     self.open_capture_dialog();
                 }
+                let label = if self.projector.is_some() { "Projector (on)" } else { "Projector" };
+                ui.menu_button(label, |ui| {
+                    ui.label(RichText::new("Fullscreen projector on…").weak());
+                    for m in monitors::list() {
+                        let on = self.projector.as_ref().is_some_and(|p| p.index == m.index);
+                        if ui.selectable_label(on, m.label()).clicked() {
+                            self.projector = Some(m);
+                            ui.close();
+                        }
+                    }
+                    if self.projector.is_some() {
+                        ui.separator();
+                        if ui.button("Close projector (Esc)").clicked() {
+                            self.projector = None;
+                            ui.close();
+                        }
+                    }
+                });
                 if let Some(src) = &self.source {
                     ui.separator();
                     ui.label(RichText::new(src.title()).strong());
@@ -786,6 +816,9 @@ impl App {
         if space {
             self.toggle_play();
         }
+        if self.projector.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.projector = None;
+        }
         let here = self.current.as_ref().map_or(0.0, |f| f.time);
         if left {
             self.seek(here - 5.0);
@@ -811,6 +844,75 @@ impl App {
         if inner.width() < MIN_WINDOW_SIZE[0] || inner.height() < MIN_WINDOW_SIZE[1] {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(WINDOW_SIZE.into()));
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(80.0, 80.0)));
+        }
+    }
+
+    /// Draws the current frame letterboxed into `ui`'s area for `output`; returns
+    /// the picture size in physical pixels.
+    fn picture(&self, ui: &mut egui::Ui, output: gpu::Output) -> Option<[u32; 2]> {
+        let ppp = ui.ctx().pixels_per_point();
+        let area = ui.max_rect();
+        let Some((rect, px)) = self.picture_rect(area, ppp) else {
+            if output == gpu::Output::Preview {
+                ui.centered_and_justified(|ui| {
+                    ui.label(RichText::new("No video").font(egui::FontId::new(28.0, theme::display_font())).weak());
+                });
+            }
+            return None;
+        };
+        if let (Some(frame), Some(src)) = (&self.current, &self.source) {
+            ui.painter().add(eframe::egui_wgpu::Callback::new_paint_callback(
+                rect,
+                gpu::Draw {
+                    output,
+                    frame: frame.clone(),
+                    frame_id: self.frame_id,
+                    dst_size: [px[0] as f32, px[1] as f32],
+                    scaler: self.settings.scaler,
+                    sharpen: self.settings.sharpen,
+                    colour: gpu::Colour {
+                        matrix: src.info.matrix,
+                        limited_range: src.info.limited_range,
+                        transfer: src.info.transfer,
+                        sdr_white: self.settings.sdr_white,
+                        peak: self.settings.hdr_peak,
+                    },
+                },
+            ));
+        } else if self.need_first {
+            ui.put(rect, egui::Spinner::new().size(32.0));
+        }
+        Some(px)
+    }
+
+    /// The projector: a borderless fullscreen window on the chosen monitor that
+    /// shows only the video, scaled to that monitor's own resolution. Esc, a
+    /// double-click or closing it from the menu ends it.
+    fn projector_window(&mut self, ctx: &egui::Context) {
+        let Some(monitor) = self.projector.clone() else { return };
+        let builder = egui::ViewportBuilder::default()
+            .with_title(format!("display-probe projector · {}", monitor.name))
+            .with_decorations(false)
+            // Borderless fullscreen on that monitor sizes the window to it (no
+            // explicit size: egui sizes are in points, which differ per display).
+            .with_monitor(monitor.index);
+        let close = ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("projector"), builder, |ui, _| {
+            let mut close = ui.ctx().input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape));
+            egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ui, |ui| {
+                self.picture(ui, gpu::Output::Projector);
+                let response = ui.interact(ui.max_rect(), ui.id().with("projector"), egui::Sense::click());
+                if response.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+                }
+                close |= response.double_clicked();
+            });
+            if self.playing || self.live() {
+                ui.ctx().request_repaint();
+            }
+            close
+        });
+        if close {
+            self.projector = None;
         }
     }
 
@@ -840,43 +942,15 @@ impl eframe::App for App {
         self.side_panel(ui);
         self.capture_window(ctx);
 
-        let ppp = ctx.pixels_per_point();
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ui, |ui| {
+            self.out_px = self.picture(ui, gpu::Output::Preview);
             let area = ui.max_rect();
-            let placed = self.picture_rect(area, ppp);
-            self.out_px = placed.map(|p| p.1);
-            let Some((rect, px)) = placed else {
-                ui.centered_and_justified(|ui| {
-                    ui.label(RichText::new("No video").font(egui::FontId::new(28.0, theme::display_font())).weak());
-                });
-                return;
-            };
-            if let (Some(frame), Some(src)) = (&self.current, &self.source) {
-                ui.painter().add(eframe::egui_wgpu::Callback::new_paint_callback(
-                    rect,
-                    gpu::Draw {
-                        frame: frame.clone(),
-                        frame_id: self.frame_id,
-                        dst_size: [px[0] as f32, px[1] as f32],
-                        scaler: self.settings.scaler,
-                        sharpen: self.settings.sharpen,
-                        colour: gpu::Colour {
-                            matrix: src.info.matrix,
-                            limited_range: src.info.limited_range,
-                            transfer: src.info.transfer,
-                            sdr_white: self.settings.sdr_white,
-                            peak: self.settings.hdr_peak,
-                        },
-                    },
-                ));
-            } else if self.need_first {
-                ui.put(rect, egui::Spinner::new().size(32.0));
-            }
             if ui.interact(area, ui.id().with("video"), egui::Sense::click()).double_clicked() {
                 let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
             }
         });
+        self.projector_window(ctx);
 
         if self.playing || self.need_first || self.capture.devices_job.is_some() || self.capture.modes_job.is_some() {
             ctx.request_repaint();

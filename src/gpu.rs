@@ -77,12 +77,14 @@ struct Variant {
     v_layout: wgpu::BindGroupLayout,
 }
 
+/// The current frame's planes, shared by every output.
 struct FrameTextures {
     size: (u32, u32),
     deep: bool,
+    /// Bumped whenever the textures are recreated, so outputs rebuild their bind groups.
+    generation: u64,
     y: wgpu::Texture,
     uv: wgpu::Texture,
-    h_bind: wgpu::BindGroup,
 }
 
 /// Horizontal pass output (dst_width x src_height luma) and the vertical pass's
@@ -93,15 +95,32 @@ struct Intermediate {
     v_bind: wgpu::BindGroup,
 }
 
+/// Everything that depends on where a picture is drawn: its own uniforms and
+/// intermediate texture, so the preview and a projector of a different size do
+/// not rebuild each other's resources every frame.
+struct Target {
+    params: wgpu::Buffer,
+    generation: u64,
+    h_bind: Option<wgpu::BindGroup>,
+    mid: Option<Intermediate>,
+}
+
+/// Where a [`Draw`] goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Output {
+    Preview = 0,
+    Projector = 1,
+}
+
 /// Long-lived GPU objects, stored in egui-wgpu's callback resources.
 struct Resources {
     /// [8-bit, 10-bit]
     variants: [Variant; 2],
-    params: wgpu::Buffer,
     srgb_target: bool,
     textures: Option<FrameTextures>,
-    mid: Option<Intermediate>,
     uploaded: u64,
+    /// Indexed by [`Output`].
+    targets: [Target; 2],
 }
 
 const MID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
@@ -211,19 +230,23 @@ pub fn init(rs: &egui_wgpu::RenderState) {
         make_variant(rs, PRELUDE_8BIT, wgpu::TextureSampleType::Float { filterable: false }),
         make_variant(rs, PRELUDE_10BIT, wgpu::TextureSampleType::Uint),
     ];
-    let params = rs.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("upscale params"),
-        size: std::mem::size_of::<Params>() as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let target = || Target {
+        params: rs.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("upscale params"),
+            size: std::mem::size_of::<Params>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }),
+        generation: 0,
+        h_bind: None,
+        mid: None,
+    };
     rs.renderer.write().callback_resources.insert(Resources {
         variants,
-        params,
         srgb_target: rs.target_format.is_srgb(),
         textures: None,
-        mid: None,
         uploaded: 0,
+        targets: [target(), target()],
     });
 }
 
@@ -240,6 +263,7 @@ pub struct Colour {
 
 /// One draw of the current frame into a rectangle of the window.
 pub struct Draw {
+    pub output: Output,
     pub frame: Arc<Frame>,
     /// Changes whenever `frame` is a new picture, so it is uploaded only once.
     pub frame_id: u64,
@@ -265,41 +289,50 @@ impl Resources {
         } else {
             (wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm)
         };
+        let generation = self.textures.as_ref().map_or(1, |t| t.generation + 1);
         let y = make_texture(device, "luma", w, h, fy, wgpu::TextureUsages::COPY_DST);
         let uv = make_texture(device, "chroma", cw, ch, fuv, wgpu::TextureUsages::COPY_DST);
-        let h_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("upscale h"),
-            layout: &self.variants[deep as usize].h_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view(&y)) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view(&uv)) },
-            ],
-        });
-        self.textures = Some(FrameTextures { size: (w, h), deep, y, uv, h_bind });
-        // The vertical pass binds these textures too.
-        self.mid = None;
+        self.textures = Some(FrameTextures { size: (w, h), deep, generation, y, uv });
         self.uploaded = 0;
     }
 
-    fn ensure_mid(&mut self, device: &wgpu::Device, w: u32, h: u32) {
-        if self.mid.as_ref().is_some_and(|m| m.size == (w, h)) {
+    /// Bind groups and the intermediate texture of one output, rebuilt when the
+    /// frame textures or the output size change.
+    fn ensure_target(&mut self, device: &wgpu::Device, output: Output, mid_w: u32) {
+        let t = self.textures.as_ref().unwrap();
+        let variant = &self.variants[t.deep as usize];
+        let target = &mut self.targets[output as usize];
+        if target.generation != t.generation {
+            target.generation = t.generation;
+            target.mid = None;
+            target.h_bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("upscale h"),
+                layout: &variant.h_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: target.params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view(&t.y)) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view(&t.uv)) },
+                ],
+            }));
+        }
+        let size = (mid_w, t.size.1);
+        if target.mid.as_ref().is_some_and(|m| m.size == size) {
             return;
         }
-        let t = self.textures.as_ref().unwrap();
-        let mid = make_texture(device, "horizontal pass", w, h, MID_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let mid =
+            make_texture(device, "horizontal pass", size.0, size.1, MID_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT);
         let mid_view = view(&mid);
         let v_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("upscale v"),
-            layout: &self.variants[t.deep as usize].v_layout,
+            layout: &variant.v_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 0, resource: target.params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view(&t.y)) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view(&t.uv)) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&mid_view) },
             ],
         });
-        self.mid = Some(Intermediate { size: (w, h), view: mid_view, v_bind });
+        target.mid = Some(Intermediate { size, view: mid_view, v_bind });
     }
 }
 
@@ -350,7 +383,7 @@ impl CallbackTrait for Draw {
         let f = &self.frame;
         let dst_w = (self.dst_size[0] as u32).max(1);
         res.ensure_textures(device, f.width, f.height, f.deep);
-        res.ensure_mid(device, dst_w, f.height);
+        res.ensure_target(device, self.output, dst_w);
         if res.uploaded != self.frame_id {
             let t = res.textures.as_ref().unwrap();
             let (cw, ch) = Frame::chroma_size(f.width, f.height);
@@ -395,11 +428,12 @@ impl CallbackTrait for Draw {
             c_scale,
             _pad: [0.0; 3],
         };
-        queue.write_buffer(&res.params, 0, bytemuck::bytes_of(&params));
+        let target = &res.targets[self.output as usize];
+        queue.write_buffer(&target.params, 0, bytemuck::bytes_of(&params));
 
         // Pass 1: horizontal luma resample, recorded before egui's render pass.
         let t = res.textures.as_ref().unwrap();
-        let mid = res.mid.as_ref().unwrap();
+        let mid = target.mid.as_ref().unwrap();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("upscale h"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -414,7 +448,7 @@ impl CallbackTrait for Draw {
             multiview_mask: None,
         });
         pass.set_pipeline(&res.variants[t.deep as usize].h_pipeline);
-        pass.set_bind_group(0, &t.h_bind, &[]);
+        pass.set_bind_group(0, target.h_bind.as_ref().unwrap(), &[]);
         pass.draw(0..3, 0..1);
         Vec::new()
     }
@@ -426,7 +460,8 @@ impl CallbackTrait for Draw {
         resources: &CallbackResources,
     ) {
         let Some(res) = resources.get::<Resources>() else { return };
-        let (Some(t), Some(mid)) = (res.textures.as_ref(), res.mid.as_ref()) else { return };
+        let target = &res.targets[self.output as usize];
+        let (Some(t), Some(mid)) = (res.textures.as_ref(), target.mid.as_ref()) else { return };
         // Pass 2: vertical resample, colour and tone mapping into egui's frame.
         render_pass.set_pipeline(&res.variants[t.deep as usize].v_pipeline);
         render_pass.set_bind_group(0, &mid.v_bind, &[]);

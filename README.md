@@ -16,6 +16,9 @@ window on an RX 6800 XT. 59.7 fps shown, no frames skipped, 10 ms of audio buffe
   60 fps NV12). Live mode always shows the newest frame and keeps audio within
   about 80 ms, so latency cannot build up. `display-probe --capture "Elgato 4K X"`
   starts a device directly.
+- **Projector:** like OBS's fullscreen projector. **Projector** in the top bar (or
+  `--projector 2`) shows only the video, fullscreen on another monitor at that
+  monitor's own resolution; Esc or a double-click closes it.
 - **Audio:** played through the default Windows output (WASAPI). For files the audio
   drives the clock, so picture and sound stay in sync.
 - **HDR files:** 10-bit decoding (P010), PQ and HLG, BT.2020 to BT.709, and tone

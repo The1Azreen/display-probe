@@ -19,3 +19,6 @@ opt-level = 3
 
 [dev-dependencies]
 naga = { version = "30.0.2", features = ["wgsl-in"] }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
