@@ -3,6 +3,10 @@
 A GPU video player and capture-card viewer with real-time upscaling and the
 [fpsprobe](https://github.com/The1Azreen/fpsprobe) look, written in Rust.
 
+![Live capture of a Nintendo Switch 2 through an Elgato 4K X at 3840×2160, 60 fps](docs/media/capture-switch2-4k60.jpg)
+<sub>Live capture: Switch 2 through an Elgato 4K X at 3840×2160 60 fps, scaled to the
+window on an RX 6800 XT. 59.7 fps shown, no frames skipped, 10 ms of audio buffered.</sub>
+
 - **Any GPU:** rendering goes through wgpu (Vulkan or DirectX 12), so the same
   build runs on AMD, Intel and NVIDIA. The panel shows which GPU and backend are in use.
 - **Upscaling:** each frame is converted from YUV and resampled straight to the
@@ -10,12 +14,20 @@ A GPU video player and capture-card viewer with real-time upscaling and the
   plus contrast-limited luma sharpening.
 - **Capture cards:** any DirectShow device (tested with an Elgato 4K X at 3840×2160
   60 fps NV12). Live mode always shows the newest frame and keeps audio within
-  about 80 ms, so latency cannot build up.
+  about 80 ms, so latency cannot build up. `display-probe --capture "Elgato 4K X"`
+  starts a device directly.
 - **Audio:** played through the default Windows output (WASAPI). For files the audio
   drives the clock, so picture and sound stay in sync.
 - **HDR files:** 10-bit decoding (P010), PQ and HLG, BT.2020 to BT.709, and tone
-  mapping to SDR with adjustable SDR white and source peak.
+  mapping to SDR: untouched below a knee, highlights rolled off so the source peak
+  lands on white. SDR white and source peak are adjustable.
 - **Decoding:** FFmpeg on PATH, with hardware decoding (D3D11VA/DXVA2) when available.
+
+## Screenshots
+
+| Upscaling a 960×540 video 2.4× (Lanczos-3) | HDR10 file tone-mapped to SDR |
+|---|---|
+| ![960×540 test pattern upscaled to 2300×1293 with Lanczos-3](docs/media/playback-upscale.jpg) | ![HDR10 test pattern with the HDR to SDR controls](docs/media/hdr10-tonemap.jpg) |
 
 ## Requirements
 
