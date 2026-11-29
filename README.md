@@ -33,6 +33,10 @@ window on an RX 6800 XT. 59.7 fps shown, no frames skipped, 10 ms of audio buffe
 |---|---|
 | ![960×540 test pattern upscaled to 2300×1293 with Lanczos-3](docs/media/playback-upscale.jpg) | ![HDR10 test pattern with the HDR to SDR controls](docs/media/hdr10-tonemap.jpg) |
 
+| Projector on Display 2 (fullscreen, 2560×1440) | Main window while projecting (4K60 capture) |
+|---|---|
+| ![Live 4K capture shown fullscreen on a 2560×1440 second monitor by the projector](docs/media/projector-display2.jpg) | ![Main window with Projector (on), live 4K60 capture at 59.8 fps](docs/media/projector-main.jpg) |
+
 ## Requirements
 
 - Rust (stable, `x86_64-pc-windows-msvc`)
