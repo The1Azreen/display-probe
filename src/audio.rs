@@ -59,9 +59,19 @@ pub struct Audio {
     pub device_name: String,
 }
 
+fn device_name(d: &cpal::Device) -> Option<String> {
+    d.description().ok().map(|d| d.name().to_string())
+}
+
+/// Names of the audio outputs (speakers, headphones…).
+pub fn output_devices() -> Vec<String> {
+    cpal::default_host().output_devices().map(|ds| ds.filter_map(|d| device_name(&d)).collect()).unwrap_or_default()
+}
+
 impl Audio {
-    /// Starts audio for `src` at `start` seconds; `Ok(None)` when it has no audio.
-    pub fn start(src: &Source, start: f64, volume: f32, paused: bool) -> Result<Option<Self>> {
+    /// Starts audio for `src` at `start` seconds on the output named `output`
+    /// (the Windows default when `None` or not found); `Ok(None)` when it has no audio.
+    pub fn start(src: &Source, start: f64, volume: f32, paused: bool, output: Option<&str>) -> Result<Option<Self>> {
         let has_audio = match &src.input {
             Input::File(_) => src.info.has_audio,
             Input::Capture(c) => c.audio.is_some(),
@@ -70,9 +80,13 @@ impl Audio {
             return Ok(None);
         }
         let host = cpal::default_host();
-        let device = host.default_output_device().context("no audio output device")?;
-        let device_name =
-            device.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "Default output".into());
+        let chosen =
+            output.and_then(|want| host.output_devices().ok()?.find(|d| device_name(d).as_deref() == Some(want)));
+        let device = match chosen {
+            Some(d) => d,
+            None => host.default_output_device().context("no audio output device")?,
+        };
+        let device_name = device_name(&device).unwrap_or_else(|| "Default output".into());
         let supported = device.default_output_config().map_err(|e| anyhow!("audio output: {e}"))?;
         if supported.sample_format() != cpal::SampleFormat::F32 {
             return Err(anyhow!("audio output uses {:?} samples; only f32 is supported", supported.sample_format()));

@@ -31,9 +31,15 @@ struct Params {
     y_scale: f32,
     c_mid: f32,         //                  c = (c - c_mid) * c_scale
     c_scale: f32,
+    crop: vec4<f32>,    // part of the source shown: x, y, width, height (pixels)
+    brightness: f32,    // picture adjustments, on the displayed (gamma-encoded) signal
+    contrast: f32,
+    saturation: f32,
+    gamma: f32,
+    hue_cos: f32,
+    hue_sin: f32,
     _pad0: f32,
     _pad1: f32,
-    _pad2: f32,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -100,14 +106,14 @@ fn support() -> f32 {
 
 // Kernel stretch per axis: 1 when enlarging, the shrink factor (max 3) otherwise.
 fn stretch() -> vec2<f32> {
-    return clamp(P.src_size / P.dst_size, vec2<f32>(1.0), vec2<f32>(3.0));
+    return clamp(P.crop.zw / P.dst_size, vec2<f32>(1.0), vec2<f32>(3.0));
 }
 
 // Pass 1: row `in.pos.y` of the source, resampled to dst_width columns.
 @fragment
 fn fs_h(in: VsOut) -> @location(0) vec4<f32> {
     let row = i32(in.pos.y);
-    let sx = in.pos.x / P.dst_size.x * P.src_size.x - 0.5;
+    let sx = P.crop.x + in.pos.x / P.dst_size.x * P.crop.z - 0.5;
     let base = floor(sx);
     let f = sx - base;
     let ib = i32(base);
@@ -167,7 +173,7 @@ fn resample_v(col: i32, sy: f32) -> f32 {
 // one source row (or output pixel, when shrinking) up and down.
 fn sharpen_y(col: i32, sy: f32, y: f32) -> f32 {
     if (P.sharpen <= 0.0) { return y; }
-    let t = max(1.0, P.src_size.y / P.dst_size.y);
+    let t = max(1.0, P.crop.w / P.dst_size.y);
     let n = mid_linear(col, sy - t);
     let s = mid_linear(col, sy + t);
     let e = mid_linear(col + 1, sy);
@@ -188,6 +194,21 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     let lo = c * 12.92;
     let hi = 1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055;
     return select(hi, lo, c <= vec3<f32>(0.0031308));
+}
+
+// Hue and saturation in BT.709 Y'CbCr, then contrast around mid grey,
+// brightness and gamma. Mirrored by Adjust::apply in picture.rs.
+fn adjust(c: vec3<f32>) -> vec3<f32> {
+    let y = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let cb0 = (c.b - y) / 1.8556;
+    let cr0 = (c.r - y) / 1.5748;
+    let cb = (cb0 * P.hue_cos - cr0 * P.hue_sin) * P.saturation;
+    let cr = (cb0 * P.hue_sin + cr0 * P.hue_cos) * P.saturation;
+    let r = y + 1.5748 * cr;
+    let b = y + 1.8556 * cb;
+    let g = (y - 0.2126 * r - 0.0722 * b) / 0.7152;
+    let v = clamp((vec3<f32>(r, g, b) - 0.5) * P.contrast + 0.5 + P.brightness, vec3<f32>(0.0), vec3<f32>(1.0));
+    return pow(v, vec3<f32>(1.0 / max(P.gamma, 0.01)));
 }
 
 // SMPTE ST 2084 (PQ) signal -> absolute nits.
@@ -239,21 +260,21 @@ fn tone_map(nits: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let col = min(i32(in.uv.x * P.dst_size.x), i32(P.dst_size.x) - 1);
-    let sy = in.uv.y * P.src_size.y - 0.5;
+    let sy = P.crop.y + in.uv.y * P.crop.w - 0.5;
     let y = (sharpen_y(col, sy, resample_v(col, sy)) - P.y_off) * P.y_scale;
-    let c = (bilinear_uv(in.uv) - P.c_mid) * P.c_scale;
+    let c = (bilinear_uv((P.crop.xy + in.uv * P.crop.zw) / P.src_size) - P.c_mid) * P.c_scale;
     let kg = 1.0 - P.kr - P.kb;
     let r = y + 2.0 * (1.0 - P.kr) * c.y;
     let b = y + 2.0 * (1.0 - P.kb) * c.x;
     let g = (y - P.kr * r - P.kb * b) / kg;
     let signal = clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
-    if (P.transfer == 0u) {
-        // SDR: the signal is already display-encoded.
-        if (P.srgb_target == 1u) { return vec4<f32>(srgb_to_linear(signal), 1.0); }
-        return vec4<f32>(signal, 1.0);
+    // SDR is already display-encoded; HDR is tone-mapped and encoded as sRGB.
+    var display = signal;
+    if (P.transfer != 0u) {
+        let nits = select(hlg_to_nits(signal), pq_to_nits(signal), P.transfer == 1u);
+        display = linear_to_srgb(tone_map(nits));
     }
-    let nits = select(hlg_to_nits(signal), pq_to_nits(signal), P.transfer == 1u);
-    let sdr = tone_map(nits);
-    if (P.srgb_target == 1u) { return vec4<f32>(sdr, 1.0); }
-    return vec4<f32>(linear_to_srgb(sdr), 1.0);
+    display = adjust(display);
+    if (P.srgb_target == 1u) { return vec4<f32>(srgb_to_linear(display), 1.0); }
+    return vec4<f32>(display, 1.0);
 }

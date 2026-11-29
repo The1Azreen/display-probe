@@ -11,17 +11,21 @@
 mod audio;
 mod gpu;
 mod monitors;
+mod picture;
+mod record;
 mod theme;
 mod video;
 
 use audio::Audio;
 use eframe::egui::{self, Color32, RichText};
 use gpu::Scaler;
+use picture::{Adjust, Aspect};
+use record::{Container, ImageFormat, RecordConfig, Recorder};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use video::{CaptureConfig, Decoder, Frame, Input, Mode, Source, Transfer};
 
@@ -68,6 +72,20 @@ struct Settings {
     sdr_white: f32,
     hdr_peak: f32,
     capture: Option<SavedCapture>,
+    /// Start the last capture device when the app opens.
+    auto_start: bool,
+    aspect: Aspect,
+    adjust: Adjust,
+    record_folder: PathBuf,
+    container: Container,
+    /// FFmpeg encoder name; empty picks the first that works.
+    encoder: String,
+    bitrate_mbps: u32,
+    record_audio: bool,
+    shot_folder: PathBuf,
+    shot_format: ImageFormat,
+    /// Audio output device name; `None` is the Windows default.
+    audio_output: Option<String>,
 }
 
 impl Default for Settings {
@@ -83,6 +101,17 @@ impl Default for Settings {
             sdr_white: 203.0,
             hdr_peak: 1000.0,
             capture: None,
+            auto_start: true,
+            aspect: Aspect::Fit,
+            adjust: Adjust::default(),
+            record_folder: record::default_folder("Videos"),
+            container: Container::Mp4,
+            encoder: String::new(),
+            bitrate_mbps: 40,
+            record_audio: true,
+            shot_folder: record::default_folder("Pictures"),
+            shot_format: ImageFormat::Png,
+            audio_output: None,
         }
     }
 }
@@ -146,6 +175,9 @@ struct Stats {
     dropped: u64,
 }
 
+/// A message for the user and whether it is an error.
+type Notice = (String, bool);
+
 /// DirectShow (video, audio) device names.
 type DeviceLists = (Vec<String>, Vec<String>);
 
@@ -186,12 +218,27 @@ struct App {
     stats: Stats,
     status: String,
     /// Picture size in physical pixels at the last layout, for the side panel.
-    out_px: Option<[u32; 2]>,
+    /// Picture size in physical pixels and its scale from the source.
+    out_px: Option<([u32; 2], f32)>,
     capture: CaptureDialog,
     /// The restored window size has been checked.
     window_checked: bool,
     /// Fullscreen projector (video only) on this monitor, like OBS's projector.
     projector: Option<monitors::Monitor>,
+    recorder: Option<Recorder>,
+    /// Video encoders that work on this PC (probed in the background).
+    encoders: Option<Vec<String>>,
+    encoders_job: Option<Receiver<Vec<String>>>,
+    /// Audio output devices, refreshed when the settings open.
+    outputs: Vec<String>,
+    settings_open: bool,
+    /// Short message shown over the video (saved files, errors) and when it appeared.
+    notice: Option<(String, bool, Instant)>,
+    /// Background jobs (screenshots, finishing recordings) report here.
+    notices: (Sender<Notice>, Receiver<Notice>),
+    egui_ctx: egui::Context,
+    /// No device remembered yet: start the first capture card the device list finds.
+    auto_pick: bool,
 }
 
 impl App {
@@ -223,32 +270,73 @@ impl App {
             capture: CaptureDialog::default(),
             window_checked: false,
             projector: None,
+            recorder: None,
+            encoders: None,
+            encoders_job: None,
+            outputs: Vec::new(),
+            settings_open: false,
+            notice: None,
+            notices: channel(),
+            egui_ctx: cc.egui_ctx.clone(),
+            auto_pick: false,
         };
+        app.load_devices();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(record::working_encoders());
+        });
+        app.encoders_job = Some(rx);
         // display-probe [video.mp4 | --capture "Elgato 4K X"] [--projector 2]
         // A bare path is also how Windows "Open with" passes the file. --projector
         // takes the display number Windows shows (Display 2 -> 2).
         let mut args = std::env::args_os().skip(1);
+        let mut opened = false;
         while let Some(arg) = args.next() {
             if arg == "--capture" {
                 if let Some(name) = args.next() {
                     app.start_capture_by_name(&name.to_string_lossy());
+                    opened = true;
                 }
             } else if arg == "--projector" {
                 let wanted = args.next().map(|n| format!("Display {}", n.to_string_lossy()));
                 app.projector = monitors::list().into_iter().find(|m| Some(&m.name) == wanted.as_ref());
             } else {
                 app.open(Path::new(&arg));
+                opened = true;
             }
+        }
+        // Otherwise show the live picture straight away, like OBS or Elgato Studio:
+        // the last device, or on a first run the first capture card found.
+        let saved = app.settings.capture.clone().filter(|c| !c.video.is_empty());
+        app.auto_pick = !opened && app.settings.auto_start && saved.is_none();
+        if !opened
+            && app.settings.auto_start
+            && let Some(c) = saved
+        {
+            app.open_capture(CaptureConfig {
+                video: c.video,
+                audio: c.audio,
+                width: c.width,
+                height: c.height,
+                fps: c.fps,
+            });
         }
         Ok(app)
     }
 
-    /// Starts `name` with the remembered mode when it matches, else 3840x2160 at 60 fps,
+    /// Starts `name` with the remembered mode when it matches, else its best mode,
     /// and the audio input whose name contains the device name.
     fn start_capture_by_name(&mut self, name: &str) {
-        let audio = video::list_devices().ok().and_then(|(_, a)| a.into_iter().find(|a| a.contains(name)));
+        let audios = match &self.capture.devices {
+            Some((_, a)) => a.clone(),
+            None => video::list_devices().map(|(_, a)| a).unwrap_or_default(),
+        };
+        let audio = audios.into_iter().find(|a| a.contains(name));
         let saved = self.settings.capture.clone().filter(|c| c.video == name);
-        let (width, height, fps) = saved.as_ref().map_or((3840, 2160, 60.0), |c| (c.width, c.height, c.fps));
+        let (width, height, fps) = match &saved {
+            Some(c) => (c.width, c.height, c.fps),
+            None => best_mode(name),
+        };
         let audio = saved.map_or(audio, |c| c.audio);
         self.open_capture(CaptureConfig { video: name.to_string(), audio, width, height, fps });
     }
@@ -258,6 +346,7 @@ impl App {
     }
 
     fn close(&mut self) {
+        self.stop_recording();
         self.decoder = None;
         self.audio = None;
         self.source = None;
@@ -312,7 +401,7 @@ impl App {
         }
         // Audio waits (paused) until the first picture arrives, so both start together.
         self.audio_note.clear();
-        match Audio::start(src, at, self.volume(), true) {
+        match Audio::start(src, at, self.volume(), true, self.settings.audio_output.as_deref()) {
             Ok(a) => self.audio = a,
             Err(e) => self.audio_note = format!("No sound: {e:#}"),
         }
@@ -424,6 +513,187 @@ impl App {
         }
     }
 
+    /// Restarts sound on the chosen output device.
+    fn restart_audio(&mut self) {
+        if self.live() {
+            let Some(src) = &self.source else { return };
+            self.audio = None;
+            self.audio_note.clear();
+            match Audio::start(src, 0.0, self.volume(), false, self.settings.audio_output.as_deref()) {
+                Ok(a) => self.audio = a,
+                Err(e) => self.audio_note = format!("No sound: {e:#}"),
+            }
+        } else if self.source.is_some() {
+            let at = self.current.as_ref().map_or(0.0, |f| f.time);
+            self.restart(at);
+        }
+    }
+
+    fn notify(&mut self, text: impl Into<String>, error: bool) {
+        self.notice = Some((text.into(), error, Instant::now()));
+    }
+
+    /// Runs `job` on a background thread and shows its message when it is done.
+    fn background(&self, job: impl FnOnce() -> (String, bool) + Send + 'static) {
+        let tx = self.notices.0.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(job());
+            ctx.request_repaint();
+        });
+    }
+
+    fn colour(&self, src: &Source) -> gpu::Colour {
+        gpu::Colour {
+            matrix: src.info.matrix,
+            limited_range: src.info.limited_range,
+            transfer: src.info.transfer,
+            sdr_white: self.settings.sdr_white,
+            peak: self.settings.hdr_peak,
+        }
+    }
+
+    /// Saves the current frame at full resolution, as it is shown.
+    fn screenshot(&mut self) {
+        let (Some(frame), Some(src)) = (self.current.clone(), &self.source) else {
+            self.notify("Nothing to save yet: open a video or start a capture.", true);
+            return;
+        };
+        let colour = self.colour(src);
+        let adjust = self.settings.adjust;
+        let (folder, format) = (self.settings.shot_folder.clone(), self.settings.shot_format);
+        self.background(move || match record::screenshot(&frame, &colour, &adjust, &folder, format) {
+            Ok(path) => (format!("Screenshot saved: {}", path.display()), false),
+            Err(e) => (format!("Screenshot failed: {e:#}"), true),
+        });
+    }
+
+    fn encoder(&self) -> String {
+        let working = self.encoders.clone().unwrap_or_default();
+        if !self.settings.encoder.is_empty() && (self.encoders.is_none() || working.contains(&self.settings.encoder)) {
+            return self.settings.encoder.clone();
+        }
+        working.into_iter().next().unwrap_or_else(|| "libx264".into())
+    }
+
+    fn toggle_recording(&mut self) {
+        if self.recorder.is_some() {
+            self.stop_recording();
+        } else {
+            self.start_recording();
+        }
+    }
+
+    fn start_recording(&mut self) {
+        let (Some(src), Some(dec)) = (&self.source, &self.decoder) else {
+            self.notify("Start a capture card first.", true);
+            return;
+        };
+        let Input::Capture(c) = &src.input else {
+            self.notify("Recording is for capture cards; this is already a file.", true);
+            return;
+        };
+        let cfg = RecordConfig {
+            folder: self.settings.record_folder.clone(),
+            container: self.settings.container,
+            encoder: self.encoder(),
+            bitrate_mbps: self.settings.bitrate_mbps,
+            audio: if self.settings.record_audio { c.audio.clone() } else { None },
+        };
+        match Recorder::start(&cfg, src.info.width, src.info.height, src.info.fps) {
+            Ok((rec, tap)) => {
+                *dec.tap.lock().unwrap() = Some(tap);
+                self.recorder = Some(rec);
+            }
+            Err(e) => self.notify(format!("Could not record: {e:#}"), true),
+        }
+    }
+
+    /// Stops recording; the file is finished in the background.
+    fn stop_recording(&mut self) {
+        if let Some(dec) = &self.decoder {
+            dec.tap.lock().unwrap().take();
+        }
+        if let Some(rec) = self.recorder.take() {
+            self.notify(format!("Finishing {}…", rec.path.display()), false);
+            self.background(move || match rec.finish() {
+                Ok(path) => (format!("Recording saved: {}", path.display()), false),
+                Err(e) => (format!("{e:#}"), true),
+            });
+        }
+    }
+
+    /// Lists capture devices in the background (for the device menu and dialog).
+    fn load_devices(&mut self) {
+        if self.capture.devices_job.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let ctx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(video::list_devices());
+            ctx.request_repaint();
+        });
+        self.capture.devices_job = Some(rx);
+    }
+
+    /// The capture dialog's choices: the remembered setup, else the Elgato.
+    fn dialog_defaults(&mut self) {
+        let d = &mut self.capture;
+        let Some((video, audio)) = d.devices.clone() else { return };
+        let saved = self.settings.capture.clone().unwrap_or_default();
+        let pick = |list: &[String], want: &str, fallback: &dyn Fn(&String) -> bool| {
+            list.iter().find(|n| !want.is_empty() && *n == want).or_else(|| list.iter().find(|n| fallback(n))).cloned()
+        };
+        d.video = pick(&video, &saved.video, &|n| n.contains("4K X") || n.contains("Elgato"))
+            .or_else(|| video.first().cloned())
+            .unwrap_or_default();
+        let base = d.video.clone();
+        d.audio = pick(&audio, saved.audio.as_deref().unwrap_or(""), &|n| !base.is_empty() && n.contains(&base));
+        d.fps = if saved.fps > 0.0 { saved.fps } else { 60.0 };
+    }
+
+    /// Collects background results and watches the recorder.
+    fn poll_jobs(&mut self) {
+        while let Ok((text, error)) = self.notices.1.try_recv() {
+            self.notify(text, error);
+        }
+        if let Some(rx) = &self.capture.devices_job
+            && let Ok(result) = rx.try_recv()
+        {
+            self.capture.devices_job = None;
+            match result {
+                Ok(lists) => {
+                    let card = lists.0.iter().find(|n| is_capture_card(n)).cloned();
+                    self.capture.devices = Some(lists);
+                    self.dialog_defaults();
+                    if std::mem::take(&mut self.auto_pick)
+                        && self.source.is_none()
+                        && let Some(name) = card
+                    {
+                        self.start_capture_by_name(&name);
+                    }
+                }
+                Err(e) => self.capture.error = format!("{e:#}"),
+            }
+        }
+        if let Some(rx) = &self.encoders_job
+            && let Ok(list) = rx.try_recv()
+        {
+            self.encoders = Some(list);
+            self.encoders_job = None;
+        }
+        if let Some(rec) = &mut self.recorder
+            && let Err(e) = rec.check()
+        {
+            if let Some(dec) = &self.decoder {
+                dec.tap.lock().unwrap().take();
+            }
+            self.recorder = None;
+            self.notify(format!("{e:#}"), true);
+        }
+    }
+
     fn pick_file(&mut self) {
         let mut dialog = rfd::FileDialog::new()
             .add_filter("Video", &["mp4", "mkv", "mov", "webm", "avi", "ts", "m2ts", "mts", "flv", "wmv"])
@@ -437,15 +707,12 @@ impl App {
     }
 
     fn open_capture_dialog(&mut self) {
-        let d = &mut self.capture;
-        d.open = true;
-        d.error.clear();
-        if d.devices.is_none() && d.devices_job.is_none() {
-            let (tx, rx) = channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(video::list_devices());
-            });
-            d.devices_job = Some(rx);
+        self.capture.open = true;
+        self.capture.error.clear();
+        if self.capture.devices.is_none() {
+            self.load_devices();
+        } else {
+            self.dialog_defaults();
         }
     }
 
@@ -458,9 +725,7 @@ impl App {
                 if ui.button("Open video…").clicked() {
                     self.pick_file();
                 }
-                if ui.button("Capture card…").clicked() {
-                    self.open_capture_dialog();
-                }
+                self.device_menu(ui);
                 let label = if self.projector.is_some() { "Projector (on)" } else { "Projector" };
                 ui.menu_button(label, |ui| {
                     ui.label(RichText::new("Fullscreen projector on…").weak());
@@ -479,9 +744,35 @@ impl App {
                         }
                     }
                 });
+                ui.separator();
+                if ui
+                    .add_enabled(self.current.is_some(), egui::Button::new("Screenshot"))
+                    .on_hover_text("Ctrl+S")
+                    .clicked()
+                {
+                    self.screenshot();
+                }
+                if let Some(rec) = &self.recorder {
+                    let text = format!("Stop recording {}", clock_text(rec.started.elapsed().as_secs_f64()));
+                    if ui.button(RichText::new(text).color(theme::RED).strong()).on_hover_text("Ctrl+R").clicked() {
+                        self.stop_recording();
+                    }
+                } else if ui
+                    .add_enabled(self.live() && self.decoder.is_some(), egui::Button::new("Record"))
+                    .on_hover_text("Ctrl+R · records the capture card to a video file")
+                    .clicked()
+                {
+                    self.start_recording();
+                }
+                if ui.button("Settings…").clicked() {
+                    self.settings_open = true;
+                    self.outputs = audio::output_devices();
+                }
                 if let Some(src) = &self.source {
                     ui.separator();
-                    ui.label(RichText::new(src.title()).strong());
+                    if !src.live() {
+                        ui.label(RichText::new(src.title()).strong());
+                    }
                     let i = &src.info;
                     let hdr = match i.transfer {
                         Transfer::Sdr => "",
@@ -501,6 +792,178 @@ impl App {
             });
             ui.add_space(2.0);
         });
+    }
+
+    /// Capture device switcher: picking one starts it with its remembered mode.
+    fn device_menu(&mut self, ui: &mut egui::Ui) {
+        let current = match self.source.as_ref().map(|s| &s.input) {
+            Some(Input::Capture(c)) => c.video.clone(),
+            _ => "Capture device".into(),
+        };
+        let mut start = None;
+        let mut dialog = false;
+        let mut refresh = false;
+        egui::ComboBox::from_id_salt("device").selected_text(current.as_str()).width(150.0).show_ui(ui, |ui| {
+            match &self.capture.devices {
+                Some((videos, _)) if !videos.is_empty() => {
+                    for v in videos {
+                        if ui.selectable_label(*v == current, v).clicked() {
+                            start = Some(v.clone());
+                        }
+                    }
+                }
+                Some(_) => {
+                    ui.weak("No capture devices found");
+                }
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Looking for devices…");
+                    });
+                }
+            }
+            ui.separator();
+            refresh = ui.selectable_label(false, "Refresh list").clicked();
+            dialog = ui.selectable_label(false, "Mode and audio…").clicked();
+        });
+        if let Some(name) = start {
+            self.start_capture_by_name(&name);
+        }
+        if refresh {
+            self.capture.devices = None;
+            self.load_devices();
+        }
+        if dialog {
+            self.open_capture_dialog();
+        }
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = true;
+        let mut audio_changed = false;
+        let folder_row = |ui: &mut egui::Ui, folder: &mut PathBuf| {
+            ui.add(egui::Label::new(folder.display().to_string()).truncate())
+                .on_hover_text(folder.display().to_string());
+            ui.horizontal(|ui| {
+                if ui.button("Browse…").clicked()
+                    && let Some(dir) = rfd::FileDialog::new().set_directory(&*folder).pick_folder()
+                {
+                    *folder = dir;
+                }
+                if ui.button("Open folder").clicked() {
+                    let _ = std::fs::create_dir_all(&*folder);
+                    let _ = std::process::Command::new("explorer").arg(&*folder).spawn();
+                }
+            });
+        };
+        egui::Window::new("Settings").open(&mut open).resizable(false).collapsible(false).default_width(460.0).show(
+            ctx,
+            |ui| {
+                let s = &mut self.settings;
+                ui.heading("General");
+                ui.checkbox(&mut s.auto_start, "Start the last capture device when display-probe opens");
+
+                ui.add_space(10.0);
+                ui.heading("Recording");
+                egui::Grid::new("rec").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    ui.label("Folder");
+                    ui.vertical(|ui| folder_row(ui, &mut s.record_folder));
+                    ui.end_row();
+                    ui.label("Format");
+                    egui::ComboBox::from_id_salt("container").selected_text(s.container.label()).show_ui(ui, |ui| {
+                        for c in [Container::Mp4, Container::Mkv] {
+                            ui.selectable_value(&mut s.container, c, c.label());
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Encoder");
+                    match &self.encoders {
+                        Some(list) => {
+                            let chosen = if s.encoder.is_empty() || !list.contains(&s.encoder) {
+                                list.first().cloned().unwrap_or_else(|| "libx264".into())
+                            } else {
+                                s.encoder.clone()
+                            };
+                            egui::ComboBox::from_id_salt("encoder")
+                                .selected_text(record::encoder_label(&chosen))
+                                .width(240.0)
+                                .show_ui(ui, |ui| {
+                                    for e in list {
+                                        if ui.selectable_label(*e == chosen, record::encoder_label(e)).clicked() {
+                                            s.encoder = e.clone();
+                                        }
+                                    }
+                                });
+                        }
+                        None => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Testing encoders…");
+                            });
+                        }
+                    }
+                    ui.end_row();
+                    ui.label("Bitrate");
+                    ui.add(egui::Slider::new(&mut s.bitrate_mbps, 5..=150).suffix(" Mbps"))
+                        .on_hover_text("About 40 Mbps HEVC suits 4K60 gameplay; raise it for fast motion.");
+                    ui.end_row();
+                    ui.label("Audio");
+                    ui.checkbox(&mut s.record_audio, "Record the capture card's audio");
+                    ui.end_row();
+                });
+                ui.weak("Recordings keep the original picture: picture adjustments apply to the preview, projector and screenshots.");
+
+                ui.add_space(10.0);
+                ui.heading("Screenshots");
+                egui::Grid::new("shots").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    ui.label("Folder");
+                    ui.vertical(|ui| folder_row(ui, &mut s.shot_folder));
+                    ui.end_row();
+                    ui.label("Format");
+                    egui::ComboBox::from_id_salt("shotfmt").selected_text(s.shot_format.label()).show_ui(ui, |ui| {
+                        for f in [ImageFormat::Png, ImageFormat::Jpeg] {
+                            ui.selectable_value(&mut s.shot_format, f, f.label());
+                        }
+                    });
+                    ui.end_row();
+                });
+
+                ui.add_space(10.0);
+                ui.heading("Audio output");
+                let label = s.audio_output.clone().unwrap_or_else(|| "Windows default".into());
+                egui::ComboBox::from_id_salt("output").selected_text(label).width(300.0).show_ui(ui, |ui| {
+                    audio_changed |= ui.selectable_value(&mut s.audio_output, None, "Windows default").changed();
+                    for o in &self.outputs {
+                        audio_changed |= ui.selectable_value(&mut s.audio_output, Some(o.clone()), o).changed();
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.heading("Hotkeys");
+                egui::Grid::new("keys").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+                    for (k, what) in [
+                        ("Ctrl+S", "Screenshot"),
+                        ("Ctrl+R", "Start / stop recording"),
+                        ("U", "Upscaler on / off"),
+                        ("Space", "Play / pause (files)"),
+                        ("Left / Right", "Seek 5 s (files)"),
+                        ("Double-click", "Fullscreen"),
+                        ("Esc", "Close the projector"),
+                    ] {
+                        ui.label(RichText::new(k).strong());
+                        ui.label(what);
+                        ui.end_row();
+                    }
+                });
+            },
+        );
+        self.settings_open = open;
+        if audio_changed {
+            self.restart_audio();
+        }
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
@@ -534,9 +997,25 @@ impl App {
                     let at = self.current.as_ref().map_or(0.0, |f| f.time);
                     self.restart(at);
                 }
-                if let (Some(src), Some([w, h])) = (&self.source, self.out_px) {
-                    let scale = w as f64 / src.info.width as f64;
+                if let (Some(src), Some(([w, h], scale))) = (&self.source, self.out_px) {
                     ui.label(format!("{}×{} to {w}×{h} ({scale:.2}×)", src.info.width, src.info.height));
+                }
+
+                ui.add_space(12.0);
+                ui.heading("Picture");
+                egui::ComboBox::from_label("Aspect").selected_text(self.settings.aspect.label()).show_ui(ui, |ui| {
+                    for a in Aspect::ALL {
+                        ui.selectable_value(&mut self.settings.aspect, a, a.label());
+                    }
+                });
+                let a = &mut self.settings.adjust;
+                ui.add(egui::Slider::new(&mut a.brightness, -0.5..=0.5).text("Brightness").fixed_decimals(2));
+                ui.add(egui::Slider::new(&mut a.contrast, 0.5..=2.0).text("Contrast").fixed_decimals(2));
+                ui.add(egui::Slider::new(&mut a.saturation, 0.0..=2.0).text("Saturation").fixed_decimals(2));
+                ui.add(egui::Slider::new(&mut a.gamma, 0.5..=2.0).text("Gamma").fixed_decimals(2));
+                ui.add(egui::Slider::new(&mut a.hue, -180.0..=180.0).text("Hue").suffix("°").fixed_decimals(0));
+                if ui.add_enabled(!a.is_default(), egui::Button::new("Reset picture")).clicked() {
+                    *a = Adjust::default();
                 }
 
                 if self.source.as_ref().is_some_and(|s| s.info.transfer != Transfer::Sdr) {
@@ -607,7 +1086,9 @@ impl App {
                     ui.colored_label(theme::RED, &self.status);
                 }
                 ui.add_space(12.0);
-                ui.weak("Space: play/pause · U: upscaler on/off\nLeft/Right: 5 s · double-click: fullscreen\nDrop a file to open");
+                ui.weak(
+                    "Space: play/pause · U: upscaler on/off\nCtrl+S: screenshot · Ctrl+R: record\nLeft/Right: 5 s · double-click: fullscreen\nDrop a file to open",
+                );
             });
         });
     }
@@ -617,15 +1098,31 @@ impl App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if self.live() {
-                    if ui.button("⏹ Stop").clicked() {
+                    if ui.button("Stop preview").on_hover_text("Closes the capture card (not a recording)").clicked() {
                         self.close();
                         self.status = String::new();
                     }
+                    // Green: live preview only. Red is kept for recording.
                     let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                    ui.painter().circle_filled(dot.center(), 5.0, theme::RED);
-                    ui.label(RichText::new("LIVE").color(theme::RED).strong());
+                    ui.painter().circle_filled(dot.center(), 5.0, theme::GREEN);
+                    ui.label(RichText::new("LIVE PREVIEW").color(theme::GREEN).strong());
                     let t = self.current.as_ref().map_or(0.0, |f| f.time);
                     ui.label(clock_text(t));
+                    if let Some(rec) = &self.recorder {
+                        ui.separator();
+                        let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                        // Blinks once a second.
+                        if rec.started.elapsed().as_millis() % 1000 < 600 {
+                            ui.painter().circle_filled(dot.center(), 5.0, theme::RED);
+                        }
+                        ui.label(RichText::new("REC").color(theme::RED).strong());
+                        ui.label(clock_text(rec.started.elapsed().as_secs_f64()));
+                        let lost = rec.dropped.load(Ordering::Relaxed);
+                        if lost > 0 {
+                            ui.colored_label(theme::YELLOW, format!("{lost} frames not recorded"));
+                        }
+                        ui.weak(rec.path.display().to_string());
+                    }
                     return;
                 }
                 let label = if self.playing { "⏸ Pause" } else { "▶ Play" };
@@ -657,31 +1154,6 @@ impl App {
         let d = &mut self.capture;
         if !d.open {
             return;
-        }
-        if let Some(rx) = &d.devices_job
-            && let Ok(result) = rx.try_recv()
-        {
-            d.devices_job = None;
-            match result {
-                Ok((video, audio)) => {
-                    let saved = self.settings.capture.clone().unwrap_or_default();
-                    let pick = |list: &[String], want: &str, fallback: &dyn Fn(&String) -> bool| {
-                        list.iter()
-                            .find(|n| !want.is_empty() && *n == want)
-                            .or_else(|| list.iter().find(|n| fallback(n)))
-                            .cloned()
-                    };
-                    d.video = pick(&video, &saved.video, &|n| n.contains("4K X") || n.contains("Elgato"))
-                        .or_else(|| video.first().cloned())
-                        .unwrap_or_default();
-                    let base = d.video.clone();
-                    d.audio =
-                        pick(&audio, saved.audio.as_deref().unwrap_or(""), &|n| !base.is_empty() && n.contains(&base));
-                    d.fps = if saved.fps > 0.0 { saved.fps } else { 60.0 };
-                    d.devices = Some((video, audio));
-                }
-                Err(e) => d.error = format!("{e:#}"),
-            }
         }
         if !d.video.is_empty() && d.modes_for != d.video && d.modes_job.is_none() {
             let (tx, rx) = channel();
@@ -798,7 +1270,7 @@ impl App {
             ui.weak("NV12 only for now: HDR (P010) capture needs a newer FFmpeg than DirectShow offers here.");
             ui.add_space(6.0);
             let ready = d.modes.get(d.mode).is_some() && d.modes_job.is_none();
-            if ui.add_enabled(ready, egui::Button::new(RichText::new("Start capture").strong())).clicked() {
+            if ui.add_enabled(ready, egui::Button::new(RichText::new("Show preview").strong())).clicked() {
                 let m = &d.modes[d.mode];
                 start = Some(CaptureConfig {
                     video: d.video.clone(),
@@ -826,8 +1298,14 @@ impl App {
         if space {
             self.toggle_play();
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::U)) {
+        if ctx.input(|i| i.key_pressed(egui::Key::U) && i.modifiers.is_none()) {
             self.settings.upscaler = !self.settings.upscaler;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S)) {
+            self.screenshot();
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::R)) {
+            self.toggle_recording();
         }
         if self.projector.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.projector = None;
@@ -862,10 +1340,10 @@ impl App {
 
     /// Draws the current frame letterboxed into `ui`'s area for `output`; returns
     /// the picture size in physical pixels.
-    fn picture(&self, ui: &mut egui::Ui, output: gpu::Output) -> Option<[u32; 2]> {
+    fn picture(&self, ui: &mut egui::Ui, output: gpu::Output) -> Option<([u32; 2], f32)> {
         let ppp = ui.ctx().pixels_per_point();
         let area = ui.max_rect();
-        let Some((rect, px)) = self.picture_rect(area, ppp) else {
+        let Some((rect, px, crop)) = self.picture_rect(area, ppp) else {
             if output == gpu::Output::Preview {
                 ui.centered_and_justified(|ui| {
                     ui.label(RichText::new("No video").font(egui::FontId::new(28.0, theme::display_font())).weak());
@@ -883,19 +1361,16 @@ impl App {
                     dst_size: [px[0] as f32, px[1] as f32],
                     scaler: if self.settings.upscaler { self.settings.scaler } else { Scaler::Bilinear },
                     sharpen: if self.settings.upscaler { self.settings.sharpen } else { 0.0 },
-                    colour: gpu::Colour {
-                        matrix: src.info.matrix,
-                        limited_range: src.info.limited_range,
-                        transfer: src.info.transfer,
-                        sdr_white: self.settings.sdr_white,
-                        peak: self.settings.hdr_peak,
-                    },
+                    colour: self.colour(src),
+                    crop,
+                    adjust: self.settings.adjust,
                 },
             ));
         } else if self.need_first {
             ui.put(rect, egui::Spinner::new().size(32.0));
         }
-        Some(px)
+        // Scale of the visible part (Fill and 1:1 crop the source).
+        Some((px, px[0] as f32 / crop[2]))
     }
 
     /// The projector: a borderless fullscreen window on the chosen monitor that
@@ -929,17 +1404,36 @@ impl App {
         }
     }
 
-    /// Letterboxed picture rectangle, snapped to whole physical pixels.
-    fn picture_rect(&self, area: egui::Rect, ppp: f32) -> Option<(egui::Rect, [u32; 2])> {
+    /// Picture rectangle for the aspect mode, snapped to whole physical pixels,
+    /// with its size in pixels and the part of the source it shows.
+    fn picture_rect(&self, area: egui::Rect, ppp: f32) -> Option<(egui::Rect, [u32; 2], [f32; 4])> {
         let src = self.source.as_ref()?;
-        let aspect = src.info.width as f32 / src.info.height as f32;
-        let (aw, ah) = (area.width() * ppp, area.height() * ppp);
-        let (w, h) = if aw / ah > aspect { (ah * aspect, ah) } else { (aw, aw / aspect) };
-        let (w, h) = (w.floor().max(1.0), h.floor().max(1.0));
-        let x = ((area.min.x * ppp) + (aw - w) / 2.0).round();
-        let y = ((area.min.y * ppp) + (ah - h) / 2.0).round();
+        let area_px = [area.min.x * ppp, area.min.y * ppp, area.width() * ppp, area.height() * ppp];
+        let ([x, y, w, h], crop) =
+            picture::layout(self.settings.aspect, area_px, [src.info.width as f32, src.info.height as f32]);
         let rect = egui::Rect::from_min_size(egui::pos2(x / ppp, y / ppp), egui::vec2(w / ppp, h / ppp));
-        Some((rect, [w as u32, h as u32]))
+        Some((rect, [w as u32, h as u32], crop))
+    }
+
+    /// The latest notice, over the bottom-left of the video for a few seconds.
+    fn toast(&self, ui: &egui::Ui) {
+        let Some((text, error, at)) = &self.notice else { return };
+        if at.elapsed() > Duration::from_secs(6) {
+            return;
+        }
+        let area = ui.max_rect();
+        let colour = if *error { theme::RED } else { Color32::from_gray(235) };
+        let galley = ui.painter().layout(
+            text.clone(),
+            egui::FontId::proportional(14.0),
+            colour,
+            (area.width() - 48.0).max(100.0),
+        );
+        let pos = area.left_bottom() + egui::vec2(20.0, -20.0 - galley.size().y);
+        let bg = egui::Rect::from_min_size(pos, galley.size()).expand(8.0);
+        ui.painter().rect_filled(bg, 6.0, Color32::from_black_alpha(210));
+        ui.painter().galley(pos, galley, colour);
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
     }
 }
 
@@ -948,12 +1442,14 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
         self.fix_restored_window(ctx);
+        self.poll_jobs();
         self.keys(ctx);
         self.advance();
         self.top_bar(ui);
         self.transport(ui);
         self.side_panel(ui);
         self.capture_window(ctx);
+        self.settings_window(ctx);
 
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ui, |ui| {
             self.out_px = self.picture(ui, gpu::Output::Preview);
@@ -962,10 +1458,17 @@ impl eframe::App for App {
                 let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
             }
+            self.toast(ui);
         });
         self.projector_window(ctx);
 
-        if self.playing || self.need_first || self.capture.devices_job.is_some() || self.capture.modes_job.is_some() {
+        if self.playing
+            || self.need_first
+            || self.recorder.is_some()
+            || self.encoders_job.is_some()
+            || self.capture.devices_job.is_some()
+            || self.capture.modes_job.is_some()
+        {
             ctx.request_repaint();
         }
     }
@@ -973,6 +1476,37 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
     }
+}
+
+/// Capture cards by name, so a first run does not start a webcam or a virtual camera.
+fn is_capture_card(name: &str) -> bool {
+    let n = name.to_lowercase();
+    [
+        "elgato",
+        "avermedia",
+        "live gamer",
+        "cam link",
+        "hd60",
+        "4k60",
+        "4k x",
+        "4k s",
+        "capture",
+        "magewell",
+        "usb video",
+    ]
+    .iter()
+    .any(|k| n.contains(k))
+        && !n.contains("virtual")
+}
+
+/// The device's largest mode at 60 fps or less (4K60 if the modes cannot be read).
+fn best_mode(name: &str) -> (u32, u32, f64) {
+    let modes = video::list_modes(name).unwrap_or_default();
+    modes
+        .iter()
+        .filter_map(|m| m.rates().into_iter().find(|&r| r <= 60.0).map(|r| (m.width, m.height, r)))
+        .max_by(|a, b| (a.0 * a.1).cmp(&(b.0 * b.1)).then(a.2.total_cmp(&b.2)))
+        .unwrap_or((3840, 2160, 60.0))
 }
 
 fn clock_text(t: f64) -> String {

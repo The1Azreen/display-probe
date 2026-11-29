@@ -6,9 +6,10 @@ use anyhow::{Context, Result, bail};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::mpsc::{Receiver, TryRecvError, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -269,6 +270,16 @@ impl Frame {
     }
 }
 
+/// Where a recorder receives a copy of every live frame. A frame the recorder is
+/// not ready for is dropped (and counted) rather than delaying the preview.
+pub struct Tap {
+    pub frames: SyncSender<Arc<Frame>>,
+    pub dropped: Arc<AtomicU64>,
+    /// Frames are counted as dropped from here on; before it the encoder is
+    /// still starting, and the recording simply begins a moment later.
+    pub count_from: Instant,
+}
+
 /// Runs `ffmpeg` and hands frames over a small bounded queue. Files decode a few
 /// frames ahead and wait for playback; live sources never wait: when the queue
 /// is full the new frame is dropped, so latency cannot build up. Dropping the
@@ -279,6 +290,8 @@ pub struct Decoder {
     stop: Arc<AtomicBool>,
     /// Live frames discarded because the player had not taken the previous ones.
     pub overflow: Arc<AtomicU64>,
+    /// Set while recording: every frame is also handed to the recorder.
+    pub tap: Arc<Mutex<Option<Tap>>>,
     reader: Option<JoinHandle<()>>,
 }
 
@@ -321,7 +334,8 @@ impl Decoder {
         let stop = Arc::new(AtomicBool::new(false));
         let overflow = Arc::new(AtomicU64::new(0));
         let (w, h, fps, deep) = (info.width, info.height, info.fps, info.ten_bit);
-        let (stop2, overflow2) = (stop.clone(), overflow.clone());
+        let tap: Arc<Mutex<Option<Tap>>> = Arc::default();
+        let (stop2, overflow2, tap2) = (stop.clone(), overflow.clone(), tap.clone());
         let reader = std::thread::spawn(move || {
             let len = Frame::byte_len(w, h, deep);
             let t0 = Instant::now();
@@ -332,6 +346,12 @@ impl Decoder {
                 }
                 let time = if live { t0.elapsed().as_secs_f64() } else { start + index as f64 / fps };
                 let frame = Arc::new(Frame { time, width: w, height: h, deep, data });
+                if let Some(t) = tap2.lock().unwrap().as_ref()
+                    && t.frames.try_send(frame.clone()).is_err()
+                    && Instant::now() >= t.count_from
+                {
+                    t.dropped.fetch_add(1, Ordering::Relaxed);
+                }
                 if live {
                     match tx.try_send(frame) {
                         Ok(()) => {}
@@ -345,7 +365,7 @@ impl Decoder {
                 }
             }
         });
-        Ok(Self { child, frames, stop, overflow, reader: Some(reader) })
+        Ok(Self { child, frames, stop, overflow, tap, reader: Some(reader) })
     }
 
     /// The next decoded frame, if one is ready. `Err` once the stream has ended.
@@ -361,6 +381,7 @@ impl Decoder {
 impl Drop for Decoder {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.tap.lock().unwrap().take();
         let _ = self.child.kill();
         let _ = self.child.wait();
         // The reader sees EOF (or a closed channel) and exits.

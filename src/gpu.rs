@@ -1,6 +1,7 @@
 //! GPU side: NV12 / P010 frame textures and the upscaling pipeline, drawn
 //! straight into egui's render pass through an egui-wgpu paint callback.
 
+use crate::picture::Adjust;
 use crate::video::{Frame, Matrix, Transfer};
 use bytemuck::{Pod, Zeroable};
 use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, ScreenDescriptor, wgpu};
@@ -31,7 +32,7 @@ impl Scaler {
     }
 }
 
-/// Mirrors `Params` in upscale.wgsl (80 bytes).
+/// Mirrors `Params` in upscale.wgsl (128 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Params {
@@ -50,7 +51,16 @@ struct Params {
     y_scale: f32,
     c_mid: f32,
     c_scale: f32,
+    /// WGSL aligns the vec4 that follows to 16 bytes.
     _pad: [f32; 3],
+    crop: [f32; 4],
+    brightness: f32,
+    contrast: f32,
+    saturation: f32,
+    gamma: f32,
+    hue_cos: f32,
+    hue_sin: f32,
+    _pad2: [f32; 2],
 }
 
 const PRELUDE_8BIT: &str = "
@@ -272,6 +282,9 @@ pub struct Draw {
     pub scaler: Scaler,
     pub sharpen: f32,
     pub colour: Colour,
+    /// Part of the source shown (x, y, w, h in source pixels), for the aspect modes.
+    pub crop: [f32; 4],
+    pub adjust: Adjust,
 }
 
 fn view(t: &wgpu::Texture) -> wgpu::TextureView {
@@ -427,6 +440,14 @@ impl CallbackTrait for Draw {
             c_mid,
             c_scale,
             _pad: [0.0; 3],
+            crop: self.crop,
+            brightness: self.adjust.brightness,
+            contrast: self.adjust.contrast,
+            saturation: self.adjust.saturation,
+            gamma: self.adjust.gamma,
+            hue_cos: self.adjust.hue.to_radians().cos(),
+            hue_sin: self.adjust.hue.to_radians().sin(),
+            _pad2: [0.0; 2],
         };
         let target = &res.targets[self.output as usize];
         queue.write_buffer(&target.params, 0, bytemuck::bytes_of(&params));
@@ -486,8 +507,20 @@ mod tests {
         }
     }
 
+    /// The Rust uniform struct has exactly the size WGSL lays `Params` out with.
     #[test]
     fn params_layout_matches_wgsl() {
-        assert_eq!(std::mem::size_of::<Params>(), 80);
+        let source = format!("{PRELUDE_8BIT}\n{}", include_str!("upscale.wgsl"));
+        let module = naga::front::wgsl::parse_str(&source).unwrap();
+        let span = module
+            .types
+            .iter()
+            .find_map(|(_, t)| match &t.inner {
+                naga::TypeInner::Struct { span, .. } if t.name.as_deref() == Some("Params") => Some(*span),
+                _ => None,
+            })
+            .expect("Params in upscale.wgsl");
+        assert_eq!(std::mem::size_of::<Params>(), span as usize);
+        assert_eq!(std::mem::size_of::<Params>(), 128);
     }
 }

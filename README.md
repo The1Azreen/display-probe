@@ -15,12 +15,27 @@ window on an RX 6800 XT. 59.7 fps shown, no frames skipped, 10 ms of audio buffe
   for plain bilinear scaling, to compare.
 - **Capture cards:** any DirectShow device (tested with an Elgato 4K X at 3840×2160
   60 fps NV12). Live mode always shows the newest frame and keeps audio within
-  about 80 ms, so latency cannot build up. `display-probe --capture "Elgato 4K X"`
-  starts a device directly.
+  about 80 ms, so latency cannot build up. Like OBS or Elgato Studio, the live
+  preview starts as soon as the app opens (the last device, or on a first run the
+  first capture card found, in its best mode up to 60 fps). Previewing never records
+  anything: recording is a separate button. The device menu in the top bar switches cards.
+  `display-probe --capture "Elgato 4K X"` starts a device directly.
+- **Recording:** **Record** (Ctrl+R) saves the capture card to MP4 or MKV with the
+  GPU encoder (AMD AMF, NVIDIA NVENC or Intel Quick Sync; x264 as a fallback) and
+  the card's audio. The preview's frames are handed straight to the encoder, so the
+  device is never opened twice; 4K60 records with no lost frames on an RX 6800 XT.
+- **Screenshots:** **Screenshot** (Ctrl+S) saves the current frame at full source
+  resolution as PNG or JPEG, exactly as shown (HDR tone mapping and picture
+  adjustments included).
+- **Picture:** brightness, contrast, saturation, gamma and hue, and aspect modes:
+  fit, stretch, fill (crop) or 1:1 pixels. They apply to the preview, projector and
+  screenshots; recordings keep the original signal.
+- **Settings:** recording and screenshot folders and formats, encoder, bitrate,
+  audio output device, auto-start, and the hotkey list.
 - **Projector:** like OBS's fullscreen projector. **Projector** in the top bar (or
   `--projector 2`) shows only the video, fullscreen on another monitor at that
   monitor's own resolution; Esc or a double-click closes it.
-- **Audio:** played through the default Windows output (WASAPI). For files the audio
+- **Audio:** played through the Windows default or a chosen output (WASAPI). For files the audio
   drives the clock, so picture and sound stay in sync.
 - **HDR files:** 10-bit decoding (P010), PQ and HLG, BT.2020 to BT.709, and tone
   mapping to SDR: untouched below a knee, highlights rolled off so the source peak
@@ -48,19 +63,22 @@ window on an RX 6800 XT. 59.7 fps shown, no frames skipped, 10 ms of audio buffe
 cargo run --release -- path\to\video.mp4
 ```
 
-Or start it without a file and use **Open video…** / **Capture card…**, or drop a
-file on the window. Space plays/pauses, Left/Right seeks 5 s, U toggles the upscaler and a double-click
-toggles fullscreen. Set `WGPU_BACKEND=dx12` or `WGPU_BACKEND=vulkan` to choose the
+Or start it without a file and use **Open video…** or the capture device menu, or
+drop a file on the window. Space plays/pauses, Left/Right seeks 5 s, U toggles the
+upscaler, Ctrl+S takes a screenshot, Ctrl+R starts or stops recording and a
+double-click toggles fullscreen. Set `WGPU_BACKEND=dx12` or `WGPU_BACKEND=vulkan` to choose the
 graphics API.
 
 ## Tests
 
-`cargo test` checks both shader variants and the uniform layout. Two more tests run
+`cargo test` checks both shader variants, the uniform layout against the WGSL,
+the aspect layouts and the CPU colour conversion used for screenshots. More tests run
 only when pointed at real inputs:
 
 ```powershell
 $env:DP_TEST_HDR = "path\to\hdr10.mkv"      # P010 decode of an HDR10 file
-$env:DP_TEST_CAPTURE = "Elgato 4K X"         # device and mode listing
+$env:DP_TEST_CAPTURE = "Elgato 4K X"         # device modes, and 6 s recorded with no lost frames
+$env:DP_TEST_RECORD = "1"                    # encodes test frames, measures 4K throughput
 cargo test --release
 ```
 
