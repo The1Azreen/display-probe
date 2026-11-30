@@ -51,8 +51,9 @@ struct Params {
     y_scale: f32,
     c_mid: f32,
     c_scale: f32,
+    sdr_on_hdr: u32,
     /// WGSL aligns the vec4 that follows to 16 bytes.
-    _pad: [f32; 3],
+    _pad: [f32; 2],
     crop: [f32; 4],
     brightness: f32,
     contrast: f32,
@@ -285,6 +286,8 @@ pub struct Draw {
     /// Part of the source shown (x, y, w, h in source pixels), for the aspect modes.
     pub crop: [f32; 4],
     pub adjust: Adjust,
+    /// The output is on a display with Windows HDR on: match an SDR monitor's dark levels.
+    pub sdr_on_hdr: bool,
 }
 
 fn view(t: &wgpu::Texture) -> wgpu::TextureView {
@@ -439,7 +442,8 @@ impl CallbackTrait for Draw {
             y_scale,
             c_mid,
             c_scale,
-            _pad: [0.0; 3],
+            sdr_on_hdr: self.sdr_on_hdr as u32,
+            _pad: [0.0; 2],
             crop: self.crop,
             brightness: self.adjust.brightness,
             contrast: self.adjust.contrast,

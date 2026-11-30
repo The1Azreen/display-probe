@@ -31,6 +31,7 @@ struct Params {
     y_scale: f32,
     c_mid: f32,         //                  c = (c - c_mid) * c_scale
     c_scale: f32,
+    sdr_on_hdr: u32,    // 1: the window is on a Windows HDR display (see below)
     crop: vec4<f32>,    // part of the source shown: x, y, width, height (pixels)
     brightness: f32,    // picture adjustments, on the displayed (gamma-encoded) signal
     contrast: f32,
@@ -275,6 +276,13 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         display = linear_to_srgb(tone_map(nits));
     }
     display = adjust(display);
+    // On a display with Windows HDR on, Windows shows SDR pictures with the
+    // piecewise sRGB curve, which lifts near-black far above what an SDR monitor
+    // (gamma 2.2) shows: noise and dither in dark scenes become visible. Re-encode
+    // so the result matches gamma 2.2, as OBS and Elgato Studio do.
+    if (P.sdr_on_hdr == 1u) {
+        display = linear_to_srgb(pow(display, vec3<f32>(2.2)));
+    }
     if (P.srgb_target == 1u) { return vec4<f32>(srgb_to_linear(display), 1.0); }
     return vec4<f32>(display, 1.0);
 }

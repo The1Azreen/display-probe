@@ -86,6 +86,8 @@ struct Settings {
     shot_format: ImageFormat,
     /// Audio output device name; `None` is the Windows default.
     audio_output: Option<String>,
+    /// On displays with Windows HDR on, show dark levels like an SDR monitor.
+    hdr_fix: bool,
 }
 
 impl Default for Settings {
@@ -112,6 +114,7 @@ impl Default for Settings {
             shot_folder: record::default_folder("Pictures"),
             shot_format: ImageFormat::Png,
             audio_output: None,
+            hdr_fix: true,
         }
     }
 }
@@ -239,6 +242,10 @@ struct App {
     egui_ctx: egui::Context,
     /// No device remembered yet: start the first capture card the device list finds.
     auto_pick: bool,
+    /// Displays with Windows HDR on, and the one the main window is on (checked every 2 s).
+    hdr_devices: Vec<String>,
+    main_device: Option<String>,
+    displays_checked: Option<Instant>,
 }
 
 impl App {
@@ -279,6 +286,9 @@ impl App {
             notices: channel(),
             egui_ctx: cc.egui_ctx.clone(),
             auto_pick: false,
+            hdr_devices: Vec::new(),
+            main_device: None,
+            displays_checked: None,
         };
         app.load_devices();
         let (tx, rx) = channel();
@@ -527,6 +537,32 @@ impl App {
             let at = self.current.as_ref().map_or(0.0, |f| f.time);
             self.restart(at);
         }
+    }
+
+    /// Which display the main window is on and which displays have HDR on.
+    fn check_displays(&mut self, ctx: &egui::Context) {
+        if self.displays_checked.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return;
+        }
+        self.displays_checked = Some(Instant::now());
+        self.hdr_devices = monitors::hdr_displays();
+        let (rect, ppp) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().native_pixels_per_point));
+        if let (Some(rect), Some(ppp)) = (rect, ppp) {
+            let c = rect.center() * ppp;
+            self.main_device = monitors::device_at(c.x as i32, c.y as i32);
+        }
+    }
+
+    fn on_hdr_display(&self, output: gpu::Output) -> bool {
+        let device = match output {
+            gpu::Output::Preview => self.main_device.clone(),
+            gpu::Output::Projector => self.projector.as_ref().map(|m| m.device.clone()),
+        };
+        self.settings.hdr_fix && device.is_some_and(|d| self.hdr_devices.contains(&d))
+    }
+
+    fn fullscreen(ctx: &egui::Context) -> bool {
+        ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
     }
 
     fn notify(&mut self, text: impl Into<String>, error: bool) {
@@ -950,8 +986,8 @@ impl App {
                         ("U", "Upscaler on / off"),
                         ("Space", "Play / pause (files)"),
                         ("Left / Right", "Seek 5 s (files)"),
-                        ("Double-click", "Fullscreen"),
-                        ("Esc", "Close the projector"),
+                        ("F11 / double-click", "Fullscreen preview (video only)"),
+                        ("Esc", "Leave fullscreen, then close the projector"),
                     ] {
                         ui.label(RichText::new(k).strong());
                         ui.label(what);
@@ -1016,6 +1052,18 @@ impl App {
                 ui.add(egui::Slider::new(&mut a.hue, -180.0..=180.0).text("Hue").suffix("°").fixed_decimals(0));
                 if ui.add_enabled(!a.is_default(), egui::Button::new("Reset picture")).clicked() {
                     *a = Adjust::default();
+                }
+                ui.checkbox(&mut self.settings.hdr_fix, "SDR dark levels on HDR screens").on_hover_text(
+                    "With Windows HDR on, Windows lifts near-black in normal (SDR) pictures, so dither \
+                     and noise in dark scenes show up. This shows them as an SDR monitor would, like \
+                     OBS and Elgato Studio do.",
+                );
+                if self.main_device.as_ref().is_some_and(|d| self.hdr_devices.contains(d)) {
+                    ui.weak(if self.settings.hdr_fix {
+                        "This screen has Windows HDR on: corrected."
+                    } else {
+                        "This screen has Windows HDR on."
+                    });
                 }
 
                 if self.source.as_ref().is_some_and(|s| s.info.transfer != Transfer::Sdr) {
@@ -1087,7 +1135,7 @@ impl App {
                 }
                 ui.add_space(12.0);
                 ui.weak(
-                    "Space: play/pause · U: upscaler on/off\nCtrl+S: screenshot · Ctrl+R: record\nLeft/Right: 5 s · double-click: fullscreen\nDrop a file to open",
+                    "Space: play/pause · U: upscaler on/off\nCtrl+S: screenshot · Ctrl+R: record\nLeft/Right: 5 s · F11 / double-click: fullscreen\nDrop a file to open",
                 );
             });
         });
@@ -1307,8 +1355,16 @@ impl App {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::R)) {
             self.toggle_recording();
         }
-        if self.projector.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.projector = None;
+        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!Self::fullscreen(ctx)));
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // Esc leaves fullscreen first, then closes the projector.
+            if Self::fullscreen(ctx) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            } else {
+                self.projector = None;
+            }
         }
         let here = self.current.as_ref().map_or(0.0, |f| f.time);
         if left {
@@ -1364,6 +1420,7 @@ impl App {
                     colour: self.colour(src),
                     crop,
                     adjust: self.settings.adjust,
+                    sdr_on_hdr: self.on_hdr_display(output),
                 },
             ));
         } else if self.need_first {
@@ -1442,12 +1499,16 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
         self.fix_restored_window(ctx);
+        self.check_displays(ctx);
         self.poll_jobs();
         self.keys(ctx);
         self.advance();
-        self.top_bar(ui);
-        self.transport(ui);
-        self.side_panel(ui);
+        // Fullscreen shows only the video, like OBS's fullscreen preview.
+        if !Self::fullscreen(ctx) {
+            self.top_bar(ui);
+            self.transport(ui);
+            self.side_panel(ui);
+        }
         self.capture_window(ctx);
         self.settings_window(ctx);
 

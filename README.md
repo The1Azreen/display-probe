@@ -30,6 +30,12 @@ window on an RX 6800 XT. 59.7 fps shown, no frames skipped, 10 ms of audio buffe
 - **Picture:** brightness, contrast, saturation, gamma and hue, and aspect modes:
   fit, stretch, fill (crop) or 1:1 pixels. They apply to the preview, projector and
   screenshots; recordings keep the original signal.
+- **HDR screens:** on a display with Windows HDR on, Windows lifts near-black in
+  normal (SDR) pictures, which makes dither and noise in dark scenes visible (a PS2
+  through a scaler shows it clearly). display-probe detects HDR per display and shows
+  dark levels as an SDR monitor would; it can be turned off under Picture.
+- **Fullscreen:** F11 or a double-click shows only the video, like OBS's fullscreen
+  preview; Esc returns to the window.
 - **Settings:** recording and screenshot folders and formats, encoder, bitrate,
   audio output device, auto-start, and the hotkey list.
 - **Projector:** like OBS's fullscreen projector. **Projector** in the top bar (or
@@ -65,8 +71,8 @@ cargo run --release -- path\to\video.mp4
 
 Or start it without a file and use **Open video…** or the capture device menu, or
 drop a file on the window. Space plays/pauses, Left/Right seeks 5 s, U toggles the
-upscaler, Ctrl+S takes a screenshot, Ctrl+R starts or stops recording and a
-double-click toggles fullscreen. Set `WGPU_BACKEND=dx12` or `WGPU_BACKEND=vulkan` to choose the
+upscaler, Ctrl+S takes a screenshot, Ctrl+R starts or stops recording, and F11 or a
+double-click toggles fullscreen (Esc leaves it). Set `WGPU_BACKEND=dx12` or `WGPU_BACKEND=vulkan` to choose the
 graphics API.
 
 ## Tests
